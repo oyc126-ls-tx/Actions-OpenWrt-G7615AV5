@@ -58,7 +58,7 @@ jobs:
             upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
 
       - name: Restore build cache (dl + ccache)
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ runner.temp }}/g7615-cache/dl
@@ -90,7 +90,11 @@ jobs:
             [ "$#" -eq 1 ] || { echo "Expected exactly one $role sysupgrade image, got $#"; exit 1; }
             [ -s "$1" ]
             [ "$(stat -c %s "$1")" -gt 10000000 ]
-            tar -tf "$1" | grep -qx root
+            # OpenWrt sysupgrade tar entries live under sysupgrade-<board>/.
+            tar -tf "$1" | grep -q "/root$" || { echo "$role: root entry missing"; exit 1; }
+            tar -tf "$1" | grep -q "/kernel$" || { echo "$role: kernel entry missing"; exit 1; }
+            tar -tf "$1" | grep -q "/CONTROL$" || { echo "$role: CONTROL entry missing"; exit 1; }
+            echo "$role image OK: $1 ($(stat -c %s "$1") bytes)"
           done
           MASTER_BIN=$(ls immortalwrt-Hyfy-*zte_g7615av5-master-squashfs-sysupgrade.bin)
           SLAVE_BIN=$(ls immortalwrt-Hyfy-*zte_g7615av5-slave-squashfs-sysupgrade.bin)
@@ -131,3 +135,15 @@ jobs:
             "$ART"/immortalwrt-Hyfy-*zte_g7615av5-slave-squashfs-sysupgrade.bin \
             "$ART"/g7615av5-sha256.txt \
             --clobber
+
+      # Save dl + ccache even when a later step fails, so the next run does not
+      # have to recompile every package from scratch again.
+      - name: Save build cache (dl + ccache)
+        if: always()
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            ${{ runner.temp }}/g7615-cache/dl
+            ${{ runner.temp }}/g7615-cache/ccache
+          key: g7615-cache-${{ hashFiles('build-g7615av5.sh', 'g7615av5/**') }}-${{ github.run_number }}
