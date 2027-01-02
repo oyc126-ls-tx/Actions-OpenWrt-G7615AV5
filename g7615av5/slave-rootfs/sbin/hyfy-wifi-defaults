@@ -1,0 +1,94 @@
+#!/bin/sh
+# First-boot Wi-Fi / ZMesh defaults for the G7615AV5 *slave* (agent) image.
+# Same random per-device WPA key scheme as the master helper, but with the
+# slave role: zmesh.global role=agent, enabled=0 (agent only), fttr_slave=1,
+# auto_adopt_fttr=0, SAE-mixed + mobility_domain 5878 to match the G7716V6
+# master's wireless settings after route B.
+CFG=/etc/config/wireless
+PSKFILE=/etc/hyfy-wifi-psk
+MARK=/etc/hyfy-wifi-defaults.done
+
+[ -f "$CFG" ] || /sbin/wifi config 2>/dev/null || true
+if [ ! -f "$CFG" ] || ! grep -q '^config wifi-device' "$CFG"; then
+	exit 1
+fi
+
+if [ -f "$MARK" ]; then
+	exit 0
+fi
+
+if [ ! -s "$PSKFILE" ]; then
+	PSK=""
+	command -v od >/dev/null 2>&1 && \
+		PSK=$(od -An -N9 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+	[ -n "$PSK" ] || PSK=$(hexdump -v -n 9 -e '1/1 "%02x"' /dev/urandom 2>/dev/null)
+	[ -n "$PSK" ] || PSK=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | md5sum 2>/dev/null | cut -c1-16)
+	[ "${#PSK}" -ge 16 ] || exit 1
+	umask 077
+	printf '%s\n' "$PSK" > "$PSKFILE"
+	chmod 600 "$PSKFILE"
+fi
+PSK=$(cat "$PSKFILE")
+[ "${#PSK}" -ge 16 ] || exit 1
+
+devices=$(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p')
+[ -n "$devices" ] || exit 1
+
+for r in $devices; do
+	uci -q set "wireless.$r.disabled=0"
+	uci -q set "wireless.$r.country=CN"
+done
+
+for s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'); do
+	dev=$(uci -q get "wireless.$s.device" 2>/dev/null || true)
+	band=$(uci -q get "wireless.$dev.band" 2>/dev/null || true)
+	case "$band" in
+		5g) ssid='Hyfy_5G' ;;
+		6g) ssid='Hyfy_6G' ;;
+		*)  ssid='Hyfy' ;;
+	esac
+	uci -q set "wireless.$s.disabled=0"
+	uci -q set "wireless.$s.ssid=$ssid"
+	uci -q set "wireless.$s.encryption=sae-mixed"
+	uci -q set "wireless.$s.key=$PSK"
+	uci -q set "wireless.$s.mobility_domain=5878"
+	[ "$(uci -q get "wireless.$s.mode" 2>/dev/null)" = "ap" ] || uci -q set "wireless.$s.mode=ap"
+	uci -q set "wireless.$s.ieee80211k=1"
+	uci -q set "wireless.$s.bss_transition=1"
+	uci -q set "wireless.$s.wnm_sleep_mode=1"
+done
+uci -q commit wireless
+
+# ZMesh slave (agent) role, as validated on the live G7615AV5 (route B).
+if uci -q get zmesh.global >/dev/null 2>&1; then
+	uci -q batch <<EOS
+set zmesh.global.enabled='0'
+set zmesh.global.role='agent'
+set zmesh.global.fttr_slave='1'
+set zmesh.global.fttr_cascade='0'
+set zmesh.global.auto_adopt_fttr='0'
+set zmesh.global.bridge='br-lan'
+set zmesh.global.network='lan'
+set zmesh.global.backhaul_policy='wired'
+set zmesh.global.mobility_domain='5878'
+set zmesh.global.ssid='Hyfy'
+set zmesh.global.passphrase='$PSK'
+set zmesh.global.key='$PSK'
+set zmesh.global.encryption='sae-mixed'
+set zmesh.global.ssid_5g='Hyfy_5G'
+set zmesh.global.passphrase_5g='$PSK'
+set zmesh.global.key_5g='$PSK'
+set zmesh.global.encryption_5g='sae-mixed'
+commit zmesh
+EOS
+fi
+
+touch "$MARK"
+chmod 600 "$MARK"
+
+if ! grep -q 'Hyfy Wi-Fi' /etc/banner 2>/dev/null; then
+	printf '\n  Hyfy Wi-Fi (slave): Hyfy / Hyfy_5G   密钥: %s\n  密钥文件: /etc/hyfy-wifi-psk (请首次登录后尽快修改)\n' "$PSK" >> /etc/banner
+fi
+
+/sbin/wifi reload >/dev/null 2>&1 || true
+exit 0

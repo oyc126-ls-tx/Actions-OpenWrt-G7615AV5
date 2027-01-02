@@ -214,8 +214,10 @@ if ! make -j"$(nproc)" V=s; then
 fi
 
 ART="$SRC/bin/targets/zte/zx279133"
+
 # OpenWrt lowercases VERSION_DIST in filenames; expose the requested "immortalwrt-Hyfy" casing.
-if [ -d "$ART" ]; then
+normalize_names() {
+  [ -d "$ART" ] || return 0
   for f in "$ART"/immortalwrt-hyfy-*; do
     [ -e "$f" ] || continue
     mv -- "$f" "$ART/immortalwrt-Hyfy-${f##*/immortalwrt-hyfy-}"
@@ -223,8 +225,58 @@ if [ -d "$ART" ]; then
   if [ -f "$ART/profiles.json" ]; then
     sed -i 's/immortalwrt-hyfy-/immortalwrt-Hyfy-/g' "$ART/profiles.json"
   fi
-  rm -f "$ART/sha256sums"
-  (cd "$ART" && find . -maxdepth 1 -type f ! -name sha256sums -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum > sha256sums)
+}
+
+# --- Master (host / controller) image ----------------------------------------
+normalize_names
+MASTER_BIN=""
+for f in "$ART"/immortalwrt-Hyfy-*zte_g7615av5-squashfs-sysupgrade.bin; do
+  [ -s "$f" ] && MASTER_BIN="$f" && break
+done
+[ -n "$MASTER_BIN" ] || { echo "No G7615AV5 sysupgrade image with the expected name was produced." >&2; exit 1; }
+MASTER_NAMED="${MASTER_BIN%-squashfs-sysupgrade.bin}-master-squashfs-sysupgrade.bin"
+mv -- "$MASTER_BIN" "$MASTER_NAMED"
+echo "Master image: $MASTER_NAMED"
+
+# --- Slave (FTTR agent) image ------------------------------------------------
+# The only difference is the two first-boot default scripts (everything else,
+# kernel and package set, is identical):
+#   etc/uci-defaults/99-g7615av5-hyfy-defaults : br-lan = fttr0+lan1-4+pon,
+#       no WAN, LAN 192.168.2.6/24, DHCP/RA/ULA off, fttr_slave=1, zte_fttr
+#       mgmt VLAN 4000 172.31.254.1/24, zmeshd off, zmesh-agent on
+#   sbin/hyfy-wifi-defaults                    : SAE-mixed, mobility_domain 5878,
+#       zmesh.global role=agent enabled=0
+# Swap the overlay and re-run make: the rootfs is re-assembled from files/ and
+# the image re-packed, no package is recompiled (ccache covers any stamp miss).
+cp -a -- "$HERE/g7615av5/slave-rootfs/." files/
+chmod 0755 files/etc/uci-defaults/99-g7615av5-hyfy-defaults files/sbin/hyfy-wifi-defaults
+grep -q "network.lan.ipaddr='192.168.2.6'" files/etc/uci-defaults/99-g7615av5-hyfy-defaults || { echo "Slave uci-defaults overlay was not applied." >&2; exit 1; }
+grep -q "zmesh.global.role='agent'" files/sbin/hyfy-wifi-defaults || { echo "Slave Wi-Fi overlay was not applied." >&2; exit 1; }
+# Drop any default-named sysupgrade image so the rebuild must produce a fresh one.
+rm -f "$ART"/immortalwrt-Hyfy-*zte_g7615av5-squashfs-sysupgrade.bin
+if ! make -j"$(nproc)" V=s; then
+  echo "Slave image rebuild failed; retrying single-threaded to show the real error..." >&2
+  make -j1 V=s
 fi
-ls "$ART"/immortalwrt-Hyfy-*zte_g7615av5*squashfs-sysupgrade.bin >/dev/null 2>&1 || { echo "No G7615AV5 sysupgrade image with the expected name was produced." >&2; exit 1; }
+normalize_names
+SLAVE_BIN=""
+for f in "$ART"/immortalwrt-Hyfy-*zte_g7615av5-squashfs-sysupgrade.bin; do
+  [ -s "$f" ] && SLAVE_BIN="$f" && break
+done
+[ -n "$SLAVE_BIN" ] || { echo "Slave G7615AV5 sysupgrade image was not produced by the second make run." >&2; exit 1; }
+SLAVE_NAMED="${SLAVE_BIN%-squashfs-sysupgrade.bin}-slave-squashfs-sysupgrade.bin"
+mv -- "$SLAVE_BIN" "$SLAVE_NAMED"
+echo "Slave image: $SLAVE_NAMED"
+
+# The two images must differ (rootfs defaults); identical bytes would mean the
+# overlay swap silently failed to land in the image.
+if cmp -s "$MASTER_NAMED" "$SLAVE_NAMED"; then
+  echo "Master and slave sysupgrade images are byte-identical; slave overlay did not land." >&2; exit 1
+fi
+
+# --- Checksums ---------------------------------------------------------------
+rm -f "$ART/sha256sums"
+(cd "$ART" && find . -maxdepth 1 -type f ! -name sha256sums -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum > sha256sums)
+ls "$ART"/immortalwrt-Hyfy-*zte_g7615av5-master-squashfs-sysupgrade.bin >/dev/null 2>&1 || { echo "Master image missing after rename." >&2; exit 1; }
+ls "$ART"/immortalwrt-Hyfy-*zte_g7615av5-slave-squashfs-sysupgrade.bin >/dev/null 2>&1 || { echo "Slave image missing after rename." >&2; exit 1; }
 find "$ART" -maxdepth 1 -type f \( -name 'immortalwrt-Hyfy-*' -o -name 'sha256sums' \) -print

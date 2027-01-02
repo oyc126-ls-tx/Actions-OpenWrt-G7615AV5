@@ -1,0 +1,140 @@
+#!/bin/sh
+# First-boot defaults for the G7615AV5 *slave* (FTTR agent) image.
+# Mirrors the validated working state of the G7615AV5 behind the G7716V6
+# master (route B): PON in br-lan, no WAN, static LAN address, DHCP/RA/ULA
+# off, zmesh.global role=agent fttr_slave=1, zmesh-agent enabled, zmeshd off.
+uci -q batch <<'EOS'
+set system.@system[0].hostname='G7615AV5-1F'
+set system.@system[0].timezone='CST-8'
+set system.@system[0].zonename='Asia/Shanghai'
+set system.@system[0].ttylogin='0'
+set system.@system[0].zram_comp_algo='lzo-rle'
+set system.ntp=timeserver
+set system.ntp.enabled='1'
+set system.ntp.enable_server='0'
+del_list system.ntp.server
+add_list system.ntp.server='ntp.aliyun.com'
+add_list system.ntp.server='ntp.tencent.com'
+add_list system.ntp.server='ntp.ntsc.ac.cn'
+add_list system.ntp.server='cn.ntp.org.cn'
+commit system
+EOS
+
+# --- Wired side: put pon (and fttr0) into br-lan, drop the WAN interface ----
+add_bridge_port() {
+	local sec="$1" port="$2" cur
+	cur="$(uci -q get "network.$sec.ports" 2>/dev/null)"
+	case " $cur " in
+		*" $port "*) ;;
+		*) uci -q add_list "network.$sec.ports=$port" ;;
+	esac
+}
+
+for sec in $(uci -q show network 2>/dev/null | sed -n 's/^network\.\([^.]*\)=device$/\1/p'); do
+	if [ "$(uci -q get "network.$sec.name" 2>/dev/null)" = "br-lan" ]; then
+		add_bridge_port "$sec" fttr0
+		add_bridge_port "$sec" pon
+	fi
+done
+
+# The slave has no WAN of its own: the PON port is bridged into br-lan.
+uci -q delete network.wan
+uci -q delete network.wan6
+uci -q delete dhcp.wan
+
+uci -q batch <<'EOS'
+set network.lan.device='br-lan'
+set network.lan.proto='static'
+set network.lan.ipaddr='192.168.2.6'
+set network.lan.netmask='255.255.255.0'
+set network.lan.multipath='off'
+delete network.lan.ip6assign
+delete network.globals.ula_prefix
+commit network
+EOS
+
+# FTTR private management channel (VLAN 4000 on fttr0), as on the live slave.
+if ! uci -q get network.fttr_mgmtdn >/dev/null 2>&1; then
+	uci -q batch <<'EOS'
+set network.fttr_mgmtdn_dev=device
+set network.fttr_mgmtdn_dev.zte_fttr_mgmt='1'
+set network.fttr_mgmtdn_dev.type='8021q'
+set network.fttr_mgmtdn_dev.ifname='fttr0'
+set network.fttr_mgmtdn_dev.vid='4000'
+set network.fttr_mgmtdn_dev.name='fttr0.4000'
+set network.fttr_mgmtdn=interface
+set network.fttr_mgmtdn.zte_fttr_mgmt='1'
+set network.fttr_mgmtdn.device='fttr0.4000'
+set network.fttr_mgmtdn.proto='static'
+set network.fttr_mgmtdn.ipaddr='172.31.254.1'
+set network.fttr_mgmtdn.netmask='255.255.255.0'
+set network.fttr_mgmtdn.auto='1'
+commit network
+EOS
+fi
+if ! uci -q get dhcp.fttr_mgmtdn >/dev/null 2>&1; then
+	uci -q batch <<'EOS'
+set dhcp.fttr_mgmtdn=dhcp
+set dhcp.fttr_mgmtdn.zte_fttr_mgmt='1'
+set dhcp.fttr_mgmtdn.interface='fttr_mgmtdn'
+set dhcp.fttr_mgmtdn.start='100'
+set dhcp.fttr_mgmtdn.limit='100'
+set dhcp.fttr_mgmtdn.leasetime='12h'
+set dhcp.fttr_mgmtdn.force='1'
+set dhcp.fttr_mgmtdn.dhcpv6='disabled'
+set dhcp.fttr_mgmtdn.ra='disabled'
+commit dhcp
+EOS
+fi
+
+# No DHCPv4 / RA / DHCPv6 / NDP on the slave LAN (clients are served by the master).
+uci -q batch <<'EOS'
+set dhcp.lan.interface='lan'
+set dhcp.lan.start='100'
+set dhcp.lan.limit='150'
+set dhcp.lan.leasetime='12h'
+set dhcp.lan.ignore='1'
+set dhcp.lan.dhcpv4='disabled'
+set dhcp.lan.dynamicdhcp='0'
+set dhcp.lan.ra='disabled'
+set dhcp.lan.dhcpv6='disabled'
+set dhcp.lan.ndp='disabled'
+delete dhcp.lan.ip6assign
+commit dhcp
+EOS
+/etc/init.d/odhcpd disable >/dev/null 2>&1 || true
+
+# --- PON + FTTR role: this box is an FTTR slave, not the master ------------
+uci -q batch <<'EOS'
+set pon.main.fttr_slave='1'
+commit pon
+set zte_fttr.global.enabled='1'
+set zte_fttr.global.auto_bridge='1'
+set zte_fttr.global.bridge_interface='lan'
+set zte_fttr.global.hairpin='1'
+set zte_fttr.global.hw_upstream='1'
+set zte_fttr.global.onu_optical_fix='1'
+set zte_fttr.global.dba_mode='static'
+set zte_fttr.global.guaranteed_mbps='0'
+set zte_fttr.global.max_mbps='0'
+set zte_fttr.global.iptv_vlan='0'
+set zte_fttr.mgmt.enabled='1'
+set zte_fttr.mgmt.vid='4000'
+set zte_fttr.mgmt.ipaddr='172.31.254.1'
+set zte_fttr.mgmt.netmask='255.255.255.0'
+set zte_fttr.mgmt.lan_access='1'
+commit zte_fttr
+EOS
+
+# Apply the Hyfy Wi-Fi / ZMesh first-boot defaults (slave variant helper).
+/sbin/hyfy-wifi-defaults || true
+
+# Slave image: zmesh-agent runs, zmeshd (controller) stays off.
+if [ -x /etc/init.d/zmeshd ]; then
+	/etc/init.d/zmeshd disable >/dev/null 2>&1 || true
+fi
+if [ -x /etc/init.d/zmesh-agent ]; then
+	/etc/init.d/zmesh-agent enable >/dev/null 2>&1 || true
+fi
+
+exit 0

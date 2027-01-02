@@ -9,7 +9,7 @@ on:
       - '.github/workflows/build-g7615av5.yml'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: g7615av5-hyfy-build
@@ -85,7 +85,19 @@ jobs:
           ART="$RUNNER_TEMP/g7615-build/ZWRT/bin/targets/zte/zx279133"
           cd "$ART"
           ls -lh
-          ls immortalwrt-Hyfy-*zte_g7615av5*squashfs-sysupgrade.bin >/dev/null
+          for role in master slave; do
+            set -- immortalwrt-Hyfy-*zte_g7615av5-"$role"-squashfs-sysupgrade.bin
+            [ "$#" -eq 1 ] || { echo "Expected exactly one $role sysupgrade image, got $#"; exit 1; }
+            [ -s "$1" ]
+            [ "$(stat -c %s "$1")" -gt 10000000 ]
+            tar -tf "$1" | grep -qx root
+          done
+          MASTER_BIN=$(ls immortalwrt-Hyfy-*zte_g7615av5-master-squashfs-sysupgrade.bin)
+          SLAVE_BIN=$(ls immortalwrt-Hyfy-*zte_g7615av5-slave-squashfs-sysupgrade.bin)
+          if cmp -s "$MASTER_BIN" "$SLAVE_BIN"; then
+            echo "Master and slave images are byte-identical; slave overlay did not land." >&2
+            exit 1
+          fi
           test -s sha256sums
           sha256sum -c sha256sums --ignore-missing
           find . -maxdepth 1 -type f -name 'immortalwrt-Hyfy-*' -print0 | sort -z | xargs -0 sha256sum | tee g7615av5-sha256.txt
@@ -98,3 +110,24 @@ jobs:
           path: ${{ runner.temp }}/g7615-build/ZWRT/bin/targets/zte/zx279133/
           if-no-files-found: error
           retention-days: 30
+
+      # Artifacts expire after 90 days and need an authenticated token to
+      # download, so also attach both images to a release for plain public
+      # download links. Non-fatal: the build result above already succeeded.
+      - name: Attach images to release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ART="$RUNNER_TEMP/g7615-build/ZWRT/bin/targets/zte/zx279133"
+          tag="g7615av5-hyfy-run${{ github.run_number }}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" \
+              --title "G7615AV5 Hyfy run ${{ github.run_number }} (${{ github.sha }})" \
+              --notes "immortalwrt-Hyfy for ZTE ZXHN G7615AV5 (ZWRT 13e8d55, commit ${{ github.sha }}). Two sysupgrade images built from the same tree: -master (host/controller first-boot defaults) and -slave (FTTR agent first-boot defaults, LAN 192.168.2.6, PON in br-lan, zmesh-agent). Flash via BootWeb."
+          fi
+          gh release upload "$tag" \
+            "$ART"/immortalwrt-Hyfy-*zte_g7615av5-master-squashfs-sysupgrade.bin \
+            "$ART"/immortalwrt-Hyfy-*zte_g7615av5-slave-squashfs-sysupgrade.bin \
+            "$ART"/g7615av5-sha256.txt \
+            --clobber
